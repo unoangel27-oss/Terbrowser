@@ -1,0 +1,13 @@
+[package]
+name = "rango"
+version = "0.2.0"
+edition = "2021"
+description = "Rango: motor de calculo por rangos de Terbrowser. Cada propiedad tiene minimo y maximo; el motor calcula lo intermedio."
+
+[lib]
+name = "rango"
+path = "src/lib.rs"
+
+[[bin]]
+name = "demo"
+path = "src/bin/demo.rs"

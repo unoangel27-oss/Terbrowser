@@ -1,0 +1,12 @@
+# Build
+/target/
+**/target/
+
+# Python
+__pycache__/
+*.pyc
+
+# Evidencias generadas (reproduce con los scripts)
+*.png
+*.bin
+!docs/**/*.png
