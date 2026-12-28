@@ -1,0 +1,39 @@
+name: Compilacion Terbrowser
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+  workflow_dispatch:
+
+jobs:
+  motor:
+    name: Pruebas del motor
+    runs-on: ubuntu-latest
+    defaults:
+      run:
+        working-directory: motor
+    steps:
+      - uses: actions/checkout@v4
+      - name: Instalar Rust
+        uses: dtolnay/rust-toolchain@stable
+      - name: Descargar dependencias (incluidas las librerias vendorizadas)
+        run: cargo fetch
+      - name: Pruebas del motor sin red
+        run: cargo test --offline
+
+  rango:
+    name: Pruebas de Rango
+    runs-on: ubuntu-latest
+    defaults:
+      run:
+        working-directory: rango
+    steps:
+      - uses: actions/checkout@v4
+      - name: Instalar Rust
+        uses: dtolnay/rust-toolchain@stable
+      - name: Descargar dependencias
+        run: cargo fetch
+      - name: Pruebas de Rango sin red
+        run: cargo test --offline
