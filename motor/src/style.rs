@@ -9,7 +9,8 @@ use rango::{Catalogo, Color, PropiedadCalculada};
 use std::collections::HashMap;
 
 use crate::css::{
-    hojas_del_documento, parsear_estilo_inline, Declaracion, Hoja, Largo, UnidadLargo, ValorCss,
+    hojas_del_documento, parsear_estilo_inline, parsear_hoja_de, Declaracion, Hoja, Largo, Origen,
+    UnidadLargo, ValorCss,
 };
 use crate::dom;
 use crate::selector::{especificidad_coincidente, Elem};
@@ -173,11 +174,24 @@ impl Estilo {
 }
 
 /// Contexto para resolver unidades relativas.
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone)]
 pub struct Contexto {
     pub ancho_vista: f32,
     pub alto_vista: f32,
     pub raiz_fuente: f32,
+    /// Catalogo de Rango (rango [1px, 300px] para `font-size`, etc.).
+    pub catalogo: Catalogo,
+}
+
+impl Contexto {
+    fn nuevo(ancho_vista: f32, alto_vista: f32) -> Self {
+        Self {
+            ancho_vista,
+            alto_vista,
+            raiz_fuente: 16.0,
+            catalogo: Catalogo::nuevo(),
+        }
+    }
 }
 
 fn largo_a_px(l: Largo, em: f32, ctx: &Contexto) -> Option<f32> {
@@ -244,8 +258,7 @@ fn calcular_font_size(valor: &ValorCss, padre_px: f32, ctx: &Contexto) -> Option
         otras => largo_a_px(Largo { valor: l.valor, unidad: otras }, padre_px, ctx)?,
     };
     // Rango: la propiedad font-size del catalogo tiene rango [1px, 300px].
-    let catalogo = Catalogo::nuevo();
-    let v = catalogo.calcular_desde(PropiedadCalculada::TamanoFuente, px as f64)?;
+    let v = ctx.catalogo.calcular_desde(PropiedadCalculada::TamanoFuente, px as f64)?;
     Some(v.numero as f32)
 }
 
@@ -807,10 +820,26 @@ fn aplicar_ua(estilo: &mut Estilo, tag: &str, padre: Option<&Estilo>) {
 /// Una entrada lista para la cascada.
 struct Candidata<'a> {
     importante: bool,
-    origen: u8, // 0 = UA, 1 = autor (hoja), 2 = inline
+    origen: Origen,
     especificidad: u32,
     orden: usize,
     decl: &'a Declaracion,
+}
+
+impl Candidata<'_> {
+    /// Clave de precedencia de la cascada CSS, de menor a mayor prioridad.
+    ///
+    /// - Normales: origen (Agente < Usuario < Autor < EnLinea) → especificidad → orden.
+    /// - `!important`: origen invertido (EnLinea/Autor < Usuario < Agente) → especificidad → orden.
+    ///   Dentro del autor, lo importante en linea gana a lo importante de hoja.
+    fn clave(&self) -> (u8, u8, u32, usize) {
+        let prioridad_origen = if self.importante {
+            self.origen.rango_importante()
+        } else {
+            self.origen.rango_normal()
+        };
+        (self.importante as u8, prioridad_origen, self.especificidad, self.orden)
+    }
 }
 
 /// Calcula los estilos de todos los nodos elemento del documento.
@@ -822,7 +851,7 @@ pub fn calcular_estilos(
     alto_vista: f32,
 ) -> HashMap<usize, Estilo> {
     let mut mapa: HashMap<usize, Estilo> = HashMap::new();
-    let mut ctx = Contexto { ancho_vista, alto_vista, raiz_fuente: 16.0 };
+    let mut ctx = Contexto::nuevo(ancho_vista, alto_vista);
     let mut orden: usize = 0;
     // Precontar orden global por hoja para que sea estable.
     let mut base_orden_hoja: Vec<usize> = Vec::with_capacity(hojas.len());
@@ -871,13 +900,15 @@ fn calcular_nodo(
     // 1) Reunir candidatas de la cascada.
     let mut candidatas: Vec<Candidata> = Vec::new();
     let elem = Elem::nuevo(handle.clone());
+
+    // 1a) Hojas (autor, usuario o agente), cada una con su origen.
     for (i_hoja, hoja) in hojas.iter().enumerate() {
         for (i_regla, regla) in hoja.reglas.iter().enumerate() {
             if let Some(esp) = especificidad_coincidente(&elem, &regla.selectores) {
                 for (i_decl, d) in regla.declaraciones.iter().enumerate() {
                     candidatas.push(Candidata {
                         importante: d.importante,
-                        origen: 1,
+                        origen: hoja.origen,
                         especificidad: esp,
                         orden: base_orden[i_hoja] + i_regla * 1000 + i_decl,
                         decl: d,
@@ -886,6 +917,8 @@ fn calcular_nodo(
             }
         }
     }
+
+    // 1b) Atributo `style=""` en linea (origen EnLinea).
     let inline: Vec<Declaracion> = dom::atributo(handle, "style")
         .map(|s| parsear_estilo_inline(&s))
         .unwrap_or_default();
@@ -893,13 +926,13 @@ fn calcular_nodo(
         *inline_orden += 1;
         candidatas.push(Candidata {
             importante: d.importante,
-            origen: 2,
+            origen: Origen::EnLinea,
             especificidad: 0,
             orden: *inline_orden,
             decl: d,
         });
     }
-    candidatas.sort_by_key(|c| (c.importante as u8, c.origen, c.especificidad, c.orden));
+    candidatas.sort_by_key(|c| c.clave());
 
     // 2) UA primero (base), con defaults por etiqueta.
     aplicar_ua(&mut estilo, &tag, estilo_padre);
@@ -948,6 +981,19 @@ fn calcular_nodo(
 /// Atajo de alto nivel: parsea el documento y calcula sus estilos.
 pub fn estilos_documento(doc: &Handle, ancho: f32, alto: f32) -> HashMap<usize, Estilo> {
     let hojas = hojas_del_documento(doc);
+    calcular_estilos(doc, &hojas, ancho, alto)
+}
+
+/// Calcula estilos anadiendo una hoja de usuario (origen `Usuario`) a las del
+/// documento; las del documento son del autor. Util para CSS de usuario.
+pub fn estilos_documento_con_usuario(
+    doc: &Handle,
+    css_usuario: &str,
+    ancho: f32,
+    alto: f32,
+) -> HashMap<usize, Estilo> {
+    let mut hojas = vec![parsear_hoja_de(css_usuario, Origen::Usuario)];
+    hojas.extend(hojas_del_documento(doc));
     calcular_estilos(doc, &hojas, ancho, alto)
 }
 
@@ -1061,5 +1107,164 @@ mod tests {
         assert_eq!(ed.border_style[0], EstiloBorde::Solid);
         assert_eq!(ed.border_color[0], Color::new(0, 255, 0));
         assert_eq!(ea.color, Color::new(0x12, 0x34, 0x56));
+    }
+
+    fn estilo_de_selector(html: &str, tag: &str) -> Estilo {
+        let (doc, mapa) = estilos(html);
+        let h = dom::buscar(&doc, tag).unwrap();
+        estilo_de(&mapa, &h).unwrap().clone()
+    }
+
+    #[test]
+    fn important_de_autor_gana_a_selector_mas_especifico() {
+        let e = estilo_de_selector(
+            "<html><head><style>p { color: #ff0000 !important; } #x { color: #0000ff; }</style></head><body><p id=\"x\">Hola</p></body></html>",
+            "p",
+        );
+        assert_eq!(e.color, Color::new(255, 0, 0));
+    }
+
+    #[test]
+    fn inline_pierde_ante_important_de_autor_y_gana_a_normal() {
+        // El atributo style sin !important es el origen mas alto de lo normal.
+        let e = estilo_de_selector(
+            "<html><head><style>p { color: #00ff00; }</style></head><body><p style=\"color: #0000ff\">Hola</p></body></html>",
+            "p",
+        );
+        assert_eq!(e.color, Color::new(0, 0, 255));
+
+        // Pero pierde frente a un !important del autor (hoja).
+        let e = estilo_de_selector(
+            "<html><head><style>p { color: #ff0000 !important; }</style></head><body><p style=\"color: #0000ff\">Hola</p></body></html>",
+            "p",
+        );
+        assert_eq!(e.color, Color::new(255, 0, 0));
+
+        // Y tambien frente a un !important de hoja con selector menos especifico.
+        let e = estilo_de_selector(
+            "<html><head><style>* { color: #ff0000 !important; }</style></head><body><p id=\"x\" style=\"color: #0000ff\">Hola</p></body></html>",
+            "p",
+        );
+        assert_eq!(e.color, Color::new(255, 0, 0));
+    }
+
+    #[test]
+    fn inline_important_gana_a_hoja_important() {
+        let e = estilo_de_selector(
+            "<html><head><style>#x { color: #ff0000 !important; }</style></head><body><p id=\"x\" style=\"color: #0000ff !important\">Hola</p></body></html>",
+            "p",
+        );
+        assert_eq!(e.color, Color::new(0, 0, 255));
+
+        // Dentro del mismo origen, el orden decide entre normales e importantes.
+        let e = estilo_de_selector(
+            "<html><head><style>p { color: #00ff00 !important; } p { color: #ff0000 !important; }</style></head><body><p>Hola</p></body></html>",
+            "p",
+        );
+        assert_eq!(e.color, Color::new(255, 0, 0));
+    }
+
+    #[test]
+    fn important_por_origen_usuario_y_agente() {
+        // Hoja de usuario: su normal pierde frente a lo normal del autor (hoja o
+        // inline), pero su !important gana al !important del autor.
+        let html = "<html><head><style>p { color: #0000ff; font-size: 20px }</style></head><body><p style=\"color: #000000; width: 10px !important\">Hola</p></body></html>";
+        let doc = dom::parsear(html);
+        let css_usuario = "p { color: #00ff00; font-size: 30px !important; width: 50px !important }";
+        let mapa = estilos_documento_con_usuario(&doc, css_usuario, 800.0, 600.0);
+        let p = dom::buscar(&doc, "p").unwrap();
+        let e = estilo_de(&mapa, &p).unwrap();
+        // El inline normal del autor gana al normal del usuario (y a la hoja).
+        assert_eq!(e.color, Color::new(0, 0, 0));
+        // Importante de usuario gana a normal de autor y a inline !important
+        // (lo importante en linea es del origen autor).
+        assert_eq!(e.width, Dimension::Largo(Largo::px(50.0)));
+        assert_eq!(e.font_size, 30.0);
+
+        // Agente !important gana incluso al usuario !important.
+        let hojas = vec![
+            parsear_hoja_de("p { color: #00ff00 !important; width: 50px !important }", Origen::Usuario),
+            parsear_hoja_de("p { color: #ff0000 !important }", Origen::Agente),
+        ];
+        let mapa = calcular_estilos(&doc, &hojas, 800.0, 600.0);
+        let e = estilo_de(&mapa, &p).unwrap();
+        assert_eq!(e.color, Color::new(255, 0, 0));
+        assert_eq!(e.width, Dimension::Largo(Largo::px(50.0)));
+    }
+
+    #[test]
+    fn rangos_de_rango_en_estilos_calculados() {
+        let doc = dom::parsear(
+            "<html><head><style>body { margin: 0 } .caja { width: [min: 10px | max: 40px]; height: [min: 20px | max: 100px]; font-size: [min: 20px | max: 60px]; color: [min: #000000 | max: #ffffff]; background-color: [min: #ff0000 | max: #0000ff]; opacity: [min: 0 | max: 1]; padding: [min: 4px | max: 12px] 0 }</style></head><body><div class=\"caja\">Hola</div></body></html>",
+        );
+        let mapa = estilos_documento(&doc, 800.0, 600.0);
+        let div = dom::buscar(&doc, "div").unwrap();
+        let e = estilo_de(&mapa, &div).unwrap();
+        // Rango::valor(0.5): 25px y 60px (no se recorta a 300px de fuente).
+        assert_eq!(e.width, Dimension::Largo(Largo::px(25.0)));
+        assert_eq!(e.height, Dimension::Largo(Largo::px(60.0)));
+        assert_eq!(e.font_size, 40.0);
+        // Colores interpolados al 50 % con Catalogo::interpolar_color.
+        assert_eq!(e.color, Color::new(127, 127, 127));
+        assert_eq!(e.fondo, Some(Color::interpolar(Color::new(255, 0, 0), Color::new(0, 0, 255), 0.5)));
+        assert_eq!(e.opacidad, 0.5);
+        assert_eq!(e.padding[0], Largo::px(8.0));
+        assert_eq!(e.padding[1], Largo::px(0.0));
+    }
+
+    #[test]
+    fn rango_con_inline_important_e_importante() {
+        let e = estilo_de_selector(
+            "<html><head><style>p { color: #ff0000 !important; }</style></head><body><p style=\"color: [min: #000000 | max: #ffffff]\">Hola</p></body></html>",
+            "p",
+        );
+        assert_eq!(e.color, Color::new(255, 0, 0));
+
+        let e = estilo_de_selector(
+            "<html><head><style>p { color: #ff0000; }</style></head><body><p style=\"color: [min: #000000 | max: #ffffff]\">Hola</p></body></html>",
+            "p",
+        );
+        assert_eq!(e.color, Color::new(127, 127, 127));
+
+        // Rango dentro de un shorthand con !important de hoja.
+        let e = estilo_de_selector(
+            "<html><head><style>p { padding: 0; } #x { padding: [min: 8px | max: 16px] !important; }</style></head><body><p id=\"x\" style=\"padding: 1px\">Hola</p></body></html>",
+            "p",
+        );
+        assert_eq!(e.padding[0], Largo::px(12.0));
+    }
+
+    #[test]
+    fn render_refleja_important_y_rango() {
+        // Caso de auditoria (Terbrowser--opinion-1): p !important rojo contra
+        // #x azul debe pintar rojo. Y una caja con fondo por rango
+        // [rojo | azul] al 50 % debe pintar el color interpolado.
+        let html = r#"<html><head><style>
+            body { margin: 0; background-color: #ffffff; }
+            p { color: #ff0000 !important; font-size: 48px; margin: 0 }
+            #x { color: #0000ff; }
+            .caja { width: [min: 100px | max: 300px]; height: 100px; background-color: [min: #ff0000 | max: #0000ff]; }
+        </style></head><body><p id="x">Hola</p><div class="caja"></div></body></html>"#;
+        let pixmap = crate::render(html, 400, 300).unwrap();
+        let px = |x: u32, y: u32| -> [u8; 4] {
+            let i = ((y * 400 + x) * 4) as usize;
+            [pixmap.data()[i], pixmap.data()[i + 1], pixmap.data()[i + 2], pixmap.data()[i + 3]]
+        };
+        // La caja mide 200 px (50 % entre 100 y 300) y pinta #7f007f (50 % entre
+        // rojo y azul). 400/2=200: dentro (x=190) hay color, fuera (x=210) blanco.
+        assert_eq!(px(20, 120), [0x7f, 0x00, 0x7f, 255]);
+        assert_eq!(px(190, 120), [0x7f, 0x00, 0x7f, 255]);
+        assert_eq!(px(210, 120), [255, 255, 255, 255]);
+        // El texto del parrafo es rojo (p !important gana a #x).
+        let mut rojos = 0usize;
+        for y in 0..60u32 {
+            for x in 0..120u32 {
+                let c = px(x, y);
+                if c[0] > 200 && c[1] < 80 && c[2] < 80 {
+                    rojos += 1;
+                }
+            }
+        }
+        assert!(rojos > 50, "el texto deberia ser rojo, pixeles rojos: {}", rojos);
     }
 }

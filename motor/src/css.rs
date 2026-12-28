@@ -6,7 +6,7 @@
 use cssparser::color::{parse_hash_color, parse_named_color};
 use cssparser::{
     AtRuleParser, DeclarationParser, ParseError, Parser as CssParser, ParserState,
-    QualifiedRuleParser, RuleBodyItemParser, RuleBodyParser, StyleSheetParser, Token,
+    QualifiedRuleParser, RuleBodyItemParser, RuleBodyParser, StyleSheetParser, ToCss, Token,
 };
 use markup5ever_rcdom::Handle;
 use rango::Color;
@@ -116,10 +116,51 @@ pub struct Regla {
     pub declaraciones: Vec<Declaracion>,
 }
 
+/// Origen de una hoja de estilos dentro de la cascada CSS.
+///
+/// Para declaraciones normales el orden de prioridad es
+/// Agente < Usuario < Autor (hoja) < EnLinea (atributo `style`).
+/// Para declaraciones `!important` el orden de origenes se invierte:
+/// EnLinea/Autor < Usuario < Agente; dentro del origen autor, lo importante
+/// en linea gana a lo importante de hoja por especificidad.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
+pub enum Origen {
+    Agente,
+    Usuario,
+    #[default]
+    Autor,
+    EnLinea,
+}
+
+impl Origen {
+    /// Prioridad de una declaracion normal (mayor = mas prioridad).
+    pub fn rango_normal(self) -> u8 {
+        match self {
+            Origen::Agente => 0,
+            Origen::Usuario => 1,
+            Origen::Autor => 2,
+            Origen::EnLinea => 3,
+        }
+    }
+
+    /// Prioridad de una declaracion `!important` (mayor = mas prioridad).
+    /// Invierte Agente/Usuario respecto a las normales; Autor y EnLinea son
+    /// ambos del autor, con lo importante en linea por encima de la hoja.
+    pub fn rango_importante(self) -> u8 {
+        match self {
+            Origen::Autor => 0,
+            Origen::EnLinea => 1,
+            Origen::Usuario => 2,
+            Origen::Agente => 3,
+        }
+    }
+}
+
 /// Hoja de estilos parseada.
 #[derive(Debug, Clone, Default)]
 pub struct Hoja {
     pub reglas: Vec<Regla>,
+    pub origen: Origen,
 }
 
 /// Convierte un nombre de color CSS a Color.
@@ -292,6 +333,98 @@ fn parsear_calc(input: &mut CssParser) -> Result<ValorCss, ErrCss> {
     error_token()
 }
 
+/// Porcentaje que el motor usa para resolver un rango CSS sin punto de
+/// interpolacion explicito: el valor intermedio (50 %).
+const PORCENTAJE_RANGO_CSS: f64 = 0.5;
+
+/// Serializa los tokens de un bloque `[ ... ]` ya abierto para pasarlos a
+/// `rango::parsear_rango`. Ignora comentarios.
+fn texto_de_bloque(input: &mut CssParser) -> Result<String, ErrCss> {
+    let mut texto = String::new();
+    while let Ok(tok) = input.next_including_whitespace() {
+        match tok.clone() {
+            Token::Comment(_) => continue,
+            Token::Function(nombre) => {
+                // `rgb(...)`, `rgba(...)`, etc.: cerrar el parentesis que el
+                // tokenizador consume al entrar al bloque.
+                texto.push_str(&nombre);
+                texto.push('(');
+                let dentro = input.parse_nested_block(texto_de_bloque)?;
+                texto.push_str(dentro.trim());
+                texto.push(')');
+            }
+            Token::ParenthesisBlock => {
+                let dentro = input.parse_nested_block(texto_de_bloque)?;
+                texto.push('(');
+                texto.push_str(dentro.trim());
+                texto.push(')');
+            }
+            otro => texto.push_str(&otro.to_css_string()),
+        }
+    }
+    Ok(texto)
+}
+
+/// Parsea un valor CSS suelto (sin `!important`) y lo devuelve tal cual.
+fn parsear_valor_simple(texto: &str) -> Option<ValorCss> {
+    let mut parser = CssParser::new(texto);
+    match parsear_valor(&mut parser) {
+        Ok((v, false)) => Some(v),
+        _ => None,
+    }
+}
+
+fn numero_como_f64(v: &ValorCss) -> Option<(f64, Option<UnidadLargo>)> {
+    match v {
+        ValorCss::Numero(n) => Some((*n as f64, None)),
+        ValorCss::Largo(l) => Some((l.valor as f64, Some(l.unidad))),
+        _ => None,
+    }
+}
+
+/// Resuelve la sintaxis Rango `[min: X | max: Y]` dentro de un valor CSS.
+///
+/// Acepta:
+/// - longitudes con la misma unidad: `[min: 10px | max: 40px]` (tambien em, rem, %, etc.);
+/// - numeros sin unidad: `[min: 0 | max: 1]` (opacidad, font-weight, line-height);
+/// - colores: `[min: #000000 | max: #ffffff]`, nombres, rgb(), rgba(), hsl(), hsla().
+///
+/// El calculo lo hace la libreria `rango` (`parsear_rango`, `Rango::valor` y
+/// `Catalogo::interpolar_color`). Sin punto de interpolacion explicito se usa
+/// el 50 % del rango. Un numero suelto junto a una longitud en px se interpreta
+/// como px. Cualquier mezcla de unidades incompatible es un valor invalido.
+fn parsear_rango_css(texto: &str) -> Result<ValorCss, ErrCss> {
+    let rodeado = format!("[{}]", texto);
+    let (min_txt, max_txt) = rango::parsear_rango(&rodeado).map_err(|_| ParseError::unexpected_token())?;
+    let min = parsear_valor_simple(&min_txt).ok_or_else(ParseError::unexpected_token)?;
+    let max = parsear_valor_simple(&max_txt).ok_or_else(ParseError::unexpected_token)?;
+
+    match (&min, &max) {
+        (ValorCss::Color(cmin), ValorCss::Color(cmax)) => {
+            // Interpolacion de color con Rango: porcentaje 0.5 entre min y max.
+            let catalogo = rango::Catalogo::nuevo();
+            let color = catalogo.interpolar_color(*cmin, *cmax, PORCENTAJE_RANGO_CSS);
+            Ok(ValorCss::Color(color))
+        }
+        _ => {
+            let (a, ua) = numero_como_f64(&min).ok_or_else(ParseError::unexpected_token)?;
+            let (b, ub) = numero_como_f64(&max).ok_or_else(ParseError::unexpected_token)?;
+            let unidad = match (ua, ub) {
+                (Some(u1), Some(u2)) if u1 == u2 => Some(u1),
+                (Some(UnidadLargo::Px), None) | (None, Some(UnidadLargo::Px)) => Some(UnidadLargo::Px),
+                (None, None) => None,
+                _ => return error_token(),
+            };
+            let r = rango::Rango::new(a, b);
+            let valor = r.valor(PORCENTAJE_RANGO_CSS) as f32;
+            Ok(match unidad {
+                Some(u) => ValorCss::Largo(Largo { valor, unidad: u }),
+                None => ValorCss::Numero(valor),
+            })
+        }
+    }
+}
+
 /// Convierte los tokens de un valor CSS en `ValorCss`. Devuelve (valor, importante).
 fn parsear_valor(input: &mut CssParser) -> Result<(ValorCss, bool), ErrCss> {
     let mut items: Vec<ValorCss> = Vec::new();
@@ -359,7 +492,13 @@ fn parsear_valor(input: &mut CssParser) -> Result<(ValorCss, bool), ErrCss> {
                     }
                 }
             }
-            Token::ParenthesisBlock | Token::SquareBracketBlock | Token::CurlyBracketBlock => {
+            Token::SquareBracketBlock => {
+                // Rango de Rango: `[min: X | max: Y]`.
+                let contenido = input.parse_nested_block(texto_de_bloque)?;
+                let v = parsear_rango_css(&contenido)?;
+                items.push(v);
+            }
+            Token::ParenthesisBlock | Token::CurlyBracketBlock => {
                 let _ = input.parse_nested_block(|_| -> Result<(), ErrCss> { Ok(()) });
                 return error_token();
             }
@@ -418,7 +557,14 @@ impl<'i> RuleBodyItemParser<'i, Declaracion, ()> for ParserDecl {
     }
 }
 
-/// Parsea una hoja de estilos CSS completa.
+/// Parsea una hoja de estilos CSS completa y le asigna un origen en la cascada.
+pub fn parsear_hoja_de(css: &str, origen: Origen) -> Hoja {
+    let mut hoja = parsear_hoja(css);
+    hoja.origen = origen;
+    hoja
+}
+
+/// Parsea una hoja de estilos CSS completa (origen autor por defecto).
 pub fn parsear_hoja(css: &str) -> Hoja {
     struct ParserHoja;
 
@@ -584,4 +730,88 @@ mod tests {
         assert_eq!(hoja.reglas.len(), 1);
         assert_eq!(hoja.reglas[0].declaraciones[0].valor.como_largo(), Some(Largo::px(80.0)));
     }
+
+    #[test]
+    fn rango_en_longitudes_numeros_y_colores() {
+        let hoja = parsear_hoja(
+            "p { width: [min: 10px | max: 40px]; color: [min: #000000 | max: #ffffff]; opacity: [min: 0 | max: 1]; padding: 12px [min: 20px | max: 60px] }",
+        );
+        assert_eq!(hoja.reglas.len(), 1);
+        let d = &hoja.reglas[0].declaraciones;
+        // Rango::valor(0.5) = 25 px.
+        assert_eq!(d[0].valor.como_largo(), Some(Largo::px(25.0)));
+        // Catalogo::interpolar_color(#000000, #ffffff, 0.5) = #7f7f7f.
+        assert_eq!(d[1].valor.como_color(), Some(Color::desde_hex("#7f7f7f").unwrap()));
+        // Rango numerico: 0.5.
+        assert_eq!(d[2].valor.como_numero(), Some(0.5));
+        // Rango dentro de una lista de cuatro lados.
+        match &d[3].valor {
+            ValorCss::Lista(v) => {
+                assert_eq!(v.len(), 2);
+                assert_eq!(v[1].como_largo(), Some(Largo::px(40.0)));
+            }
+            _ => panic!("padding deberia ser lista"),
+        }
+    }
+
+    #[test]
+    fn rango_acepta_porcentajes_orden_invertido_y_colores_rgb() {
+        let hoja = parsear_hoja(
+            "p { width: [min: 10% | max: 40%]; height: [ max: 80px | min: 20px ]; background-color: [min: rgb(255, 0, 0) | max: blue]; border-width: [min: 1px | max: 5] }",
+        );
+        let d = &hoja.reglas[0].declaraciones;
+        assert_eq!(d[0].valor.como_largo(), Some(Largo { valor: 25.0, unidad: UnidadLargo::Pct }));
+        assert_eq!(d[1].valor.como_largo(), Some(Largo::px(50.0)));
+        assert_eq!(d[2].valor.como_color(), Some(Color::interpolar(Color::new(255, 0, 0), Color::new(0, 0, 255), 0.5)));
+        // Un numero suelto junto a una longitud en px se toma como px.
+        assert_eq!(d[3].valor.como_largo(), Some(Largo::px(3.0)));
+    }
+
+    #[test]
+    fn rango_invalido_descarta_la_declaracion() {
+        let hoja = parsear_hoja(
+            "p { width: [min: 10px | max: 2em]; color: [10px | 20px]; font-size: [min: 10px]; height: 30px }",
+        );
+        let d = &hoja.reglas[0].declaraciones;
+        assert_eq!(d.len(), 1, "solo height deberia sobrevivir: {:?}", d);
+        assert_eq!(d[0].nombre, "height");
+    }
+
+    #[test]
+    fn rango_con_important_y_en_inline() {
+        let hoja = parsear_hoja("p { width: [min: 10px | max: 40px] !important; }");
+        let d = &hoja.reglas[0].declaraciones;
+        assert!(d[0].importante);
+        assert_eq!(d[0].valor.como_largo(), Some(Largo::px(25.0)));
+
+        let inline = parsear_estilo_inline("color: [min: #000000 | max: #ffffff]; width: [min: 10px | max: 40px] !important");
+        assert_eq!(inline.len(), 2);
+        assert_eq!(inline[0].valor.como_color(), Some(Color::new(127, 127, 127)));
+        assert!(inline[1].importante);
+        assert_eq!(inline[1].valor.como_largo(), Some(Largo::px(25.0)));
+    }
+
+    #[test]
+    fn rango_como_funcion_css_es_invalido() {
+        // El calculo de un rango es del motor, no una funcion CSS arbitraria.
+        let hoja = parsear_hoja("p { width: calc(10px + 5px); height: foo(10px) }");
+        assert_eq!(hoja.reglas[0].declaraciones.len(), 1);
+        assert_eq!(hoja.reglas[0].declaraciones[0].nombre, "width");
+    }
+
+    #[test]
+    fn origen_por_defecto_es_autor_y_prioridades() {
+        let hoja = parsear_hoja("p { color: red }");
+        assert_eq!(hoja.origen, Origen::Autor);
+        assert_eq!(parsear_hoja_de("p { color: red }", Origen::Usuario).origen, Origen::Usuario);
+        // Normales: Agente < Usuario < Autor < EnLinea.
+        assert!(Origen::Agente.rango_normal() < Origen::Usuario.rango_normal());
+        assert!(Origen::Usuario.rango_normal() < Origen::Autor.rango_normal());
+        assert!(Origen::Autor.rango_normal() < Origen::EnLinea.rango_normal());
+        // Importantes: Agente > Usuario > EnLinea > Autor.
+        assert!(Origen::Agente.rango_importante() > Origen::Usuario.rango_importante());
+        assert!(Origen::Usuario.rango_importante() > Origen::EnLinea.rango_importante());
+        assert!(Origen::EnLinea.rango_importante() > Origen::Autor.rango_importante());
+    }
 }
+
